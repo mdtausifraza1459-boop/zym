@@ -847,6 +847,12 @@ export async function getDb(): Promise<GymDatabase> {
       ...m,
       status: computeMemberStatus(m, parsed.siteSettings?.expiryWarningDaysPrimary || 7),
     }));
+    parsed.users = (parsed.users || []).map((u) => ({
+      ...u,
+      uid: u.uid || '',
+      mustChangePassword: Boolean(u.mustChangePassword),
+      role: (typeof u.role === 'string' ? u.role.toUpperCase() : 'MEMBER') as StoredUser['role'],
+    }));
     cachedDb = parsed;
     return cachedDb;
   } catch {

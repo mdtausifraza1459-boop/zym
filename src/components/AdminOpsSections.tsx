@@ -1,8 +1,15 @@
 import React, { useState } from 'react';
 import {
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  sendPasswordResetEmail,
+  updatePassword,
+} from 'firebase/auth';
+import {
   Bell,
   CheckCircle2,
   Download,
+  Edit3,
   KeyRound,
   Plus,
   Trash2,
@@ -10,6 +17,14 @@ import {
   UserX,
 } from 'lucide-react';
 import { apiFetch, compressImageToDataUrl, downloadCsv } from '../lib/api';
+import {
+  auth,
+  clearMustChangePasswordInFirestore,
+  provisionStaffFirebaseAccount,
+  removeAdminInFirestore,
+  SUPER_ADMIN_EMAIL,
+  syncAdminUpdateInFirestore,
+} from '../lib/firebase';
 import type {
   AttendanceRecord,
   DashboardSummary,
@@ -109,13 +124,17 @@ export const AdminOpsSections: React.FC<OpsProps> = ({
   const [newUserFullName, setNewUserFullName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserPhone, setNewUserPhone] = useState('');
-  const [newUserRole, setNewUserRole] = useState<UserRole>('admin');
+  const [newUserRole, setNewUserRole] = useState<UserRole>('ADMIN');
   const [newUserPass, setNewUserPass] = useState('');
+  const [editingUser, setEditingUser] = useState<UserAccount | null>(null);
+  const [editUserName, setEditUserName] = useState('');
+  const [editUserPhone, setEditUserPhone] = useState('');
   const [issuedCodeInfo, setIssuedCodeInfo] = useState('');
 
   // Password change
   const [curPw, setCurPw] = useState('');
   const [nextPw, setNextPw] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
 
   // ================= 7. TRAINERS MANAGEMENT =================
   if (section === 'trainers') {
@@ -888,7 +907,7 @@ export const AdminOpsSections: React.FC<OpsProps> = ({
   }
 
   // ================= 14. WEBSITE MANAGEMENT (SUPER ADMIN) =================
-  if (section === 'website' && user.role === 'super_admin') {
+  if (section === 'website' && user.role === 'SUPER_ADMIN') {
     return (
       <form
         onSubmit={async (e) => {
@@ -1034,37 +1053,53 @@ export const AdminOpsSections: React.FC<OpsProps> = ({
     );
   }
 
-  // ================= 15. USER & ROLE MANAGEMENT (SUPER ADMIN) =================
-  if (section === 'users' && user.role === 'super_admin') {
+  // ================= 15. USER & ROLE MANAGEMENT (SUPER ADMIN ONLY) =================
+  if (section === 'users' && user.role === 'SUPER_ADMIN') {
     return (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <form
           onSubmit={async (e) => {
             e.preventDefault();
+            setIssuedCodeInfo('');
             try {
+              const fbRes = await provisionStaffFirebaseAccount({
+                email: newUserEmail,
+                password: newUserPass,
+                fullName: newUserFullName,
+                role: newUserRole,
+              });
+
               await apiFetch('/api/users', {
                 method: 'POST',
                 body: JSON.stringify({
+                  uid: fbRes.uid || '',
                   fullName: newUserFullName,
                   email: newUserEmail,
                   phone: newUserPhone,
                   role: newUserRole,
-                  password: newUserPass,
+                  mustChangePassword: true,
                 }),
               });
+
               setNewUserFullName('');
               setNewUserEmail('');
               setNewUserPhone('');
               setNewUserPass('');
-              onStatusMessage('Account provisioned.');
+              if (fbRes.warning) {
+                setIssuedCodeInfo(fbRes.warning);
+              }
+              onStatusMessage('Account provisioned securely.');
               await onRefresh();
             } catch (err) {
-              onStatusMessage(err instanceof Error ? err.message : 'Failed to create user', true);
+              onStatusMessage(err instanceof Error ? err.message : 'Failed to create account', true);
             }
           }}
           className="lg:col-span-4 rounded-xl bg-[#121715] border border-[#222B27] p-5 space-y-3 h-fit"
         >
-          <h3 className="text-base font-semibold">Provision Staff / Role Account</h3>
+          <h3 className="text-base font-semibold">Create Admin / Staff Account</h3>
+          <p className="text-[11px] text-[#A1ABA6]">
+            Only the Super Admin can provision, edit, suspend, or remove Admin and staff accounts.
+          </p>
           <input
             type="text"
             required
@@ -1093,10 +1128,10 @@ export const AdminOpsSections: React.FC<OpsProps> = ({
             onChange={(e) => setNewUserRole(e.target.value as UserRole)}
             className="w-full px-3 py-2 rounded-lg bg-[#080B0A] border border-[#222B27] text-sm"
           >
-            <option value="admin">Admin / Receptionist</option>
-            <option value="trainer">Trainer / Coach</option>
-            <option value="member">Member / Student</option>
-            <option value="super_admin">Super Admin / Owner</option>
+            <option value="ADMIN">Admin / Receptionist</option>
+            <option value="TRAINER">Trainer / Coach</option>
+            <option value="MEMBER">Member / Student</option>
+            <option value="SUPER_ADMIN">Super Admin</option>
           </select>
           <input
             type="password"
@@ -1111,7 +1146,7 @@ export const AdminOpsSections: React.FC<OpsProps> = ({
             type="submit"
             className="w-full py-2.5 rounded-lg bg-[#39FF14] text-[#080B0A] text-sm font-semibold"
           >
-            Create User Account
+            Create Account
           </button>
         </form>
 
@@ -1121,6 +1156,67 @@ export const AdminOpsSections: React.FC<OpsProps> = ({
               {issuedCodeInfo}
             </div>
           )}
+
+          {editingUser && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                try {
+                  const res = await apiFetch<{ user: UserAccount }>(`/api/users/${editingUser.id}`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({ fullName: editUserName, phone: editUserPhone }),
+                  });
+                  await syncAdminUpdateInFirestore({
+                    uid: res.user.uid,
+                    email: res.user.email,
+                    fullName: res.user.fullName,
+                    role: res.user.role,
+                    isActive: res.user.isActive,
+                  });
+                  setEditingUser(null);
+                  onStatusMessage('Account details updated.');
+                  await onRefresh();
+                } catch (err) {
+                  onStatusMessage(err instanceof Error ? err.message : 'Update failed', true);
+                }
+              }}
+              className="rounded-xl bg-[#121715] border border-[#39FF14]/40 p-4 flex flex-wrap items-end gap-3 text-xs"
+            >
+              <div className="flex-1 min-w-[160px]">
+                <label className="text-[#A1ABA6] block mb-1">Edit Name ({editingUser.email})</label>
+                <input
+                  type="text"
+                  required
+                  value={editUserName}
+                  onChange={(e) => setEditUserName(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-[#080B0A] border border-[#222B27] text-sm"
+                />
+              </div>
+              <div className="flex-1 min-w-[140px]">
+                <label className="text-[#A1ABA6] block mb-1">Phone</label>
+                <input
+                  type="tel"
+                  value={editUserPhone}
+                  onChange={(e) => setEditUserPhone(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-[#080B0A] border border-[#222B27] text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-[#39FF14] text-[#080B0A] font-semibold"
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingUser(null)}
+                className="px-3 py-2 rounded-lg border border-[#222B27] text-[#A1ABA6]"
+              >
+                Cancel
+              </button>
+            </form>
+          )}
+
           <div className="rounded-xl bg-[#121715] border border-[#222B27] p-5 overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
@@ -1132,83 +1228,133 @@ export const AdminOpsSections: React.FC<OpsProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {users.map((u) => (
-                  <tr key={u.id} className="border-b border-[#1D2522]/60">
-                    <td className="py-3 pr-4">
-                      <div className="font-medium text-[#F2F5F3]">{u.fullName}</div>
-                      <div className="text-[#A1ABA6]">{u.email}</div>
-                    </td>
-                    <td className="py-3 pr-4">
-                      <select
-                        value={u.role}
-                        disabled={u.id === user.id}
-                        onChange={async (e) => {
-                          try {
-                            await apiFetch(`/api/users/${u.id}`, {
-                              method: 'PATCH',
-                              body: JSON.stringify({ role: e.target.value }),
-                            });
-                            await onRefresh();
-                          } catch (err) {
-                            onStatusMessage(err instanceof Error ? err.message : 'Failed', true);
-                          }
-                        }}
-                        className="px-2 py-1 rounded bg-[#080B0A] border border-[#222B27]"
-                      >
-                        <option value="super_admin">Super Admin</option>
-                        <option value="admin">Admin / Reception</option>
-                        <option value="trainer">Trainer</option>
-                        <option value="member">Member</option>
-                      </select>
-                    </td>
-                    <td className="py-3 pr-4">
-                      <span className={u.isActive ? 'text-[#39FF14]' : 'text-red-400'}>
-                        {u.isActive ? 'Active' : 'Deactivated'}
-                      </span>
-                    </td>
-                    <td className="py-3 text-right space-x-2 whitespace-nowrap">
-                      <button
-                        onClick={async () => {
-                          const res = await apiFetch<{ resetCode: string; email: string }>(
-                            `/api/users/${u.id}/reset-code`,
-                            { method: 'POST' }
-                          );
-                          setIssuedCodeInfo(
-                            `One-time password reset code for ${res.email}: ${res.resetCode} (expires in 15 min)`
-                          );
-                        }}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#080B0A] border border-[#222B27] hover:border-[#39FF14]"
-                      >
-                        <KeyRound className="w-3 h-3" />
-                        Reset Code
-                      </button>
-                      {u.id !== user.id && (
+                {users.map((u) => {
+                  const isProtectedOwner = u.id === user.id || u.email.toLowerCase() === SUPER_ADMIN_EMAIL;
+                  return (
+                    <tr key={u.id} className="border-b border-[#1D2522]/60">
+                      <td className="py-3 pr-4">
+                        <div className="font-medium text-[#F2F5F3]">{u.fullName}</div>
+                        <div className="text-[#A1ABA6]">{u.email}</div>
+                      </td>
+                      <td className="py-3 pr-4">
+                        <select
+                          value={u.role}
+                          disabled={isProtectedOwner}
+                          onChange={async (e) => {
+                            try {
+                              const nextRole = e.target.value as UserRole;
+                              const res = await apiFetch<{ user: UserAccount }>(`/api/users/${u.id}`, {
+                                method: 'PATCH',
+                                body: JSON.stringify({ role: nextRole }),
+                              });
+                              await syncAdminUpdateInFirestore({
+                                uid: res.user.uid,
+                                email: res.user.email,
+                                fullName: res.user.fullName,
+                                role: res.user.role,
+                                isActive: res.user.isActive,
+                              });
+                              onStatusMessage('Role updated.');
+                              await onRefresh();
+                            } catch (err) {
+                              onStatusMessage(err instanceof Error ? err.message : 'Failed', true);
+                            }
+                          }}
+                          className="px-2 py-1 rounded bg-[#080B0A] border border-[#222B27] disabled:opacity-60"
+                        >
+                          <option value="SUPER_ADMIN">Super Admin</option>
+                          <option value="ADMIN">Admin / Reception</option>
+                          <option value="TRAINER">Trainer</option>
+                          <option value="MEMBER">Member</option>
+                        </select>
+                      </td>
+                      <td className="py-3 pr-4">
+                        <span className={u.isActive ? 'text-[#39FF14]' : 'text-red-400'}>
+                          {u.isActive ? 'Active' : 'Suspended'}
+                        </span>
+                      </td>
+                      <td className="py-3 text-right space-x-1.5 whitespace-nowrap">
+                        <button
+                          onClick={() => {
+                            setEditingUser(u);
+                            setEditUserName(u.fullName);
+                            setEditUserPhone(u.phone);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#080B0A] border border-[#222B27] hover:border-[#39FF14]"
+                          title="Edit Account"
+                        >
+                          <Edit3 className="w-3 h-3" />
+                          Edit
+                        </button>
                         <button
                           onClick={async () => {
-                            await apiFetch(`/api/users/${u.id}`, {
-                              method: 'PATCH',
-                              body: JSON.stringify({ isActive: !u.isActive }),
-                            });
-                            await onRefresh();
+                            try {
+                              await sendPasswordResetEmail(auth, u.email);
+                              setIssuedCodeInfo(`Firebase password reset email sent to ${u.email}.`);
+                            } catch (err) {
+                              onStatusMessage(
+                                err instanceof Error ? err.message : 'Could not send reset email',
+                                true
+                              );
+                            }
                           }}
                           className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#080B0A] border border-[#222B27] hover:border-[#39FF14]"
                         >
-                          {u.isActive ? (
-                            <>
-                              <UserX className="w-3 h-3 text-red-400" />
-                              Deactivate
-                            </>
-                          ) : (
-                            <>
-                              <UserCheck className="w-3 h-3 text-[#39FF14]" />
-                              Activate
-                            </>
-                          )}
+                          <KeyRound className="w-3 h-3" />
+                          Reset Email
                         </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                        {!isProtectedOwner && (
+                          <>
+                            <button
+                              onClick={async () => {
+                                const res = await apiFetch<{ user: UserAccount }>(`/api/users/${u.id}`, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ isActive: !u.isActive }),
+                                });
+                                await syncAdminUpdateInFirestore({
+                                  uid: res.user.uid,
+                                  email: res.user.email,
+                                  fullName: res.user.fullName,
+                                  role: res.user.role,
+                                  isActive: res.user.isActive,
+                                });
+                                onStatusMessage(res.user.isActive ? 'Account reactivated.' : 'Account suspended.');
+                                await onRefresh();
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#080B0A] border border-[#222B27] hover:border-[#39FF14]"
+                            >
+                              {u.isActive ? (
+                                <>
+                                  <UserX className="w-3 h-3 text-amber-400" />
+                                  Suspend
+                                </>
+                              ) : (
+                                <>
+                                  <UserCheck className="w-3 h-3 text-[#39FF14]" />
+                                  Activate
+                                </>
+                              )}
+                            </button>
+                            <button
+                              onClick={async () => {
+                                if (!window.confirm(`Remove account ${u.fullName} (${u.email})?`)) return;
+                                await apiFetch(`/api/users/${u.id}`, { method: 'DELETE' });
+                                await removeAdminInFirestore(u.uid);
+                                onStatusMessage('Account removed.');
+                                await onRefresh();
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#080B0A] border border-[#222B27] hover:border-red-400 text-[#A1ABA6] hover:text-red-400"
+                              title="Remove Account"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Remove
+                            </button>
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1218,9 +1364,11 @@ export const AdminOpsSections: React.FC<OpsProps> = ({
   }
 
   // ================= 16. SETTINGS =================
+  const hasPasswordProvider = auth.currentUser?.providerData.some((p) => p.providerId === 'password') ?? false;
+
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-4xl">
-      {user.role === 'super_admin' && (
+      {user.role === 'SUPER_ADMIN' && (
         <form
           onSubmit={async (e) => {
             e.preventDefault();
@@ -1272,48 +1420,97 @@ export const AdminOpsSections: React.FC<OpsProps> = ({
         </form>
       )}
 
-      <form
-        onSubmit={async (e) => {
-          e.preventDefault();
-          try {
-            await apiFetch('/api/auth/change-password', {
-              method: 'POST',
-              body: JSON.stringify({ currentPassword: curPw, newPassword: nextPw }),
-            });
-            setCurPw('');
-            setNextPw('');
-            onStatusMessage('Your account password has been updated.');
-          } catch (err) {
-            onStatusMessage(err instanceof Error ? err.message : 'Password change failed', true);
-          }
-        }}
-        className="rounded-xl bg-[#121715] border border-[#222B27] p-6 space-y-4"
-      >
+      <div className="rounded-xl bg-[#121715] border border-[#222B27] p-6 space-y-4">
         <h3 className="text-base font-semibold">Security · Change Password</h3>
-        <input
-          type="password"
-          required
-          placeholder="Current Password"
-          value={curPw}
-          onChange={(e) => setCurPw(e.target.value)}
-          className="w-full px-3 py-2 rounded-lg bg-[#080B0A] border border-[#222B27] text-sm"
-        />
-        <input
-          type="password"
-          required
-          minLength={8}
-          placeholder="New Password (8+ chars)"
-          value={nextPw}
-          onChange={(e) => setNextPw(e.target.value)}
-          className="w-full px-3 py-2 rounded-lg bg-[#080B0A] border border-[#222B27] text-sm"
-        />
-        <button
-          type="submit"
-          className="px-5 py-2 rounded-lg bg-[#39FF14] text-[#080B0A] text-xs font-semibold"
-        >
-          Update Password
-        </button>
-      </form>
+        {hasPasswordProvider ? (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (nextPw.length < 8) {
+                onStatusMessage('New password must be at least 8 characters.', true);
+                return;
+              }
+              if (nextPw !== confirmPw) {
+                onStatusMessage('New password and confirmation do not match.', true);
+                return;
+              }
+              const fbUser = auth.currentUser;
+              if (!fbUser || !fbUser.email) {
+                onStatusMessage('No active Firebase session found.', true);
+                return;
+              }
+              try {
+                const cred = EmailAuthProvider.credential(fbUser.email, curPw);
+                await reauthenticateWithCredential(fbUser, cred);
+                await updatePassword(fbUser, nextPw);
+                await clearMustChangePasswordInFirestore(fbUser.uid);
+                await apiFetch('/api/auth/password-changed', { method: 'POST' });
+                setCurPw('');
+                setNextPw('');
+                setConfirmPw('');
+                onStatusMessage('Your Firebase password has been updated securely.');
+              } catch (err) {
+                onStatusMessage(err instanceof Error ? err.message : 'Password change failed', true);
+              }
+            }}
+            className="space-y-3"
+          >
+            <input
+              type="password"
+              required
+              placeholder="Current Password"
+              value={curPw}
+              onChange={(e) => setCurPw(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg bg-[#080B0A] border border-[#222B27] text-sm"
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              placeholder="New Password (8+ chars)"
+              value={nextPw}
+              onChange={(e) => setNextPw(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg bg-[#080B0A] border border-[#222B27] text-sm"
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              placeholder="Confirm New Password"
+              value={confirmPw}
+              onChange={(e) => setConfirmPw(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg bg-[#080B0A] border border-[#222B27] text-sm"
+            />
+            <button
+              type="submit"
+              className="px-5 py-2 rounded-lg bg-[#39FF14] text-[#080B0A] text-xs font-semibold"
+            >
+              Update Password
+            </button>
+          </form>
+        ) : (
+          <div className="space-y-3 text-xs text-[#A1ABA6]">
+            <p>
+              You signed in via Google SSO. You can set or reset an email password for {user.email} via Firebase
+              Authentication.
+            </p>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await sendPasswordResetEmail(auth, user.email);
+                  onStatusMessage(`Password setup/reset email sent to ${user.email}.`);
+                } catch (err) {
+                  onStatusMessage(err instanceof Error ? err.message : 'Unable to send reset email', true);
+                }
+              }}
+              className="px-4 py-2 rounded-lg bg-[#39FF14] text-[#080B0A] text-xs font-semibold"
+            >
+              Send Password Setup / Reset Email
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

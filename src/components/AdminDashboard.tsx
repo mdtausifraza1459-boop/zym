@@ -214,7 +214,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     { key: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
   ];
 
-  const visibleNav = navItems.filter((n) => !n.ownerOnly || user.role === 'super_admin');
+  const visibleNav = navItems.filter((n) => !n.ownerOnly || user.role === 'SUPER_ADMIN');
 
   if (!data || !summary) {
     return (
@@ -391,7 +391,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div>
             <p className="font-semibold text-[#F2F5F3] truncate">{user.fullName}</p>
             <p className="text-[#A1ABA6]">
-              {user.role === 'super_admin' ? 'Super Admin / Owner' : 'Admin / Receptionist'}
+              {user.role === 'SUPER_ADMIN' ? 'Super Admin / Owner' : 'Admin / Receptionist'}
             </p>
           </div>
           <div className="flex gap-2">

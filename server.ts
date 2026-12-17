@@ -6,12 +6,9 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
   createAuthMiddleware,
-  hashPassword,
-  hashResetCode,
   requireRoles,
   sanitizeUser,
-  signAuthToken,
-  verifyPassword,
+  SUPER_ADMIN_EMAIL,
   type AuthenticatedRequest,
   type StoredUser,
 } from './server/auth';
@@ -66,30 +63,63 @@ function nowTimeHHMM(): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-function normalizePhoneDigits(phone: string): string {
-  return phone.replace(/\D/g, '');
-}
-
-const requireAuth = createAuthMiddleware((id) => {
-  // Note: sync lookup against cachedDb populated on startup / getDb calls
-  return cachedUsersMap.get(id);
-});
-
-const cachedUsersMap = new Map<string, StoredUser>();
-function syncUsersCache(users: StoredUser[]) {
-  cachedUsersMap.clear();
-  for (const u of users) cachedUsersMap.set(u.id, u);
-}
-
-// Initialize DB once at boot
-getDb().then((db) => syncUsersCache(db.users)).catch(console.error);
-
-// Middleware to ensure DB is loaded into cache
-app.use('/api', async (_req, _res, next) => {
+async function resolveUserFromFirebaseToken(decoded: {
+  uid: string;
+  email?: string;
+  name?: string;
+  firebase?: { sign_in_provider?: string };
+}): Promise<StoredUser> {
   const db = await getDb();
-  syncUsersCache(db.users);
-  next();
-});
+  const email = (decoded.email || '').trim().toLowerCase();
+  const uid = decoded.uid;
+  const isOwnerEmail = email === SUPER_ADMIN_EMAIL;
+  const signInProvider = decoded.firebase?.sign_in_provider || '';
+
+  // Match existing user by uid first, then by email (preserving without duplicating)
+  let user = db.users.find((u) => u.uid === uid || u.email.toLowerCase() === email);
+  let dirty = false;
+
+  if (user) {
+    if (!user.uid || user.uid !== uid) {
+      user.uid = uid;
+      dirty = true;
+    }
+    if (isOwnerEmail && user.role !== 'SUPER_ADMIN') {
+      user.role = 'SUPER_ADMIN';
+      user.isActive = true;
+      dirty = true;
+    }
+    user.lastLoginAt = new Date().toISOString();
+    if (dirty) {
+      await persistDb(db);
+    }
+    return user;
+  }
+
+  const today = todayIso();
+  const displayName = cleanStr(decoded.name, 120) || (isOwnerEmail ? 'Gym Owner' : email.split('@')[0] || 'Member');
+  const linkedMember = db.members.find((m) => m.email.toLowerCase() === email);
+
+  user = {
+    id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+    uid,
+    fullName: displayName,
+    email,
+    phone: linkedMember?.phone || '',
+    role: isOwnerEmail ? 'SUPER_ADMIN' : 'MEMBER',
+    isActive: true,
+    mustChangePassword: isOwnerEmail && signInProvider === 'password',
+    linkedMemberId: linkedMember?.memberId,
+    createdAt: today,
+    lastLoginAt: new Date().toISOString(),
+  };
+
+  db.users.push(user);
+  await persistDb(db);
+  return user;
+}
+
+const requireAuth = createAuthMiddleware(resolveUserFromFirebaseToken);
 
 // ================= PUBLIC ENDPOINTS =================
 app.get('/api/public/bootstrap', async (_req, res) => {
@@ -139,259 +169,105 @@ app.post('/api/public/enquiries', async (req, res) => {
   res.status(201).json({ enquiry });
 });
 
-// ================= AUTHENTICATION ENDPOINTS =================
-app.get('/api/auth/status', async (_req, res) => {
-  const db = await getDb();
-  const hasOwner = db.users.some((u) => u.role === 'super_admin');
-  res.json({ hasOwner });
-});
-
-app.post('/api/auth/bootstrap-owner', async (req, res) => {
-  const db = await getDb();
-  if (db.users.some((u) => u.role === 'super_admin')) {
-    res.status(409).json({ error: 'Super Admin account has already been claimed.' });
-    return;
-  }
-
-  const fullName = cleanStr(req.body?.fullName, 120);
-  const email = cleanStr(req.body?.email, 160).toLowerCase();
-  const phone = cleanStr(req.body?.phone, 40) || db.siteSettings.phone;
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-
-  if (!fullName || !isValidEmail(email) || password.length < 8) {
-    res.status(400).json({ error: 'Full name, valid email, and password (8+ characters) are required.' });
-    return;
-  }
-
-  const { hash, salt } = hashPassword(password);
-  const user: StoredUser = {
-    id: `usr-${crypto.randomUUID().slice(0, 8)}`,
-    fullName,
-    email,
-    phone,
-    role: 'super_admin',
-    isActive: true,
-    passwordHash: hash,
-    passwordSalt: salt,
-    createdAt: todayIso(),
-    lastLoginAt: new Date().toISOString(),
-  };
-
-  db.users.push(user);
-  syncUsersCache(db.users);
-  await persistDb(db);
-
-  const token = signAuthToken(user);
-  res.status(201).json({ token, user: sanitizeUser(user) });
-});
-
-app.post('/api/auth/login', async (req, res) => {
-  const email = cleanStr(req.body?.email, 160).toLowerCase();
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-
-  if (!isValidEmail(email) || !password) {
-    res.status(400).json({ error: 'Valid email and password are required.' });
-    return;
-  }
-
-  const db = await getDb();
-  const user = db.users.find((u) => u.email.toLowerCase() === email);
-  if (!user || !verifyPassword(password, user.passwordHash, user.passwordSalt)) {
-    res.status(401).json({ error: 'Invalid email or password.' });
-    return;
-  }
-  if (!user.isActive) {
-    res.status(403).json({ error: 'Your account has been deactivated by the administrator.' });
-    return;
-  }
-
-  user.lastLoginAt = new Date().toISOString();
-  await persistDb(db);
-  const token = signAuthToken(user);
-  res.json({ token, user: sanitizeUser(user) });
-});
-
-app.post('/api/auth/register', async (req, res) => {
-  const fullName = cleanStr(req.body?.fullName, 120);
-  const email = cleanStr(req.body?.email, 160).toLowerCase();
-  const phone = cleanStr(req.body?.phone, 40);
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  const planId = cleanStr(req.body?.planId, 80);
-
-  if (!fullName || !isValidEmail(email) || !phone || password.length < 8) {
-    res.status(400).json({ error: 'Full name, phone, valid email, and password (8+ chars) are required.' });
-    return;
-  }
-
-  const db = await getDb();
-  if (db.users.some((u) => u.email.toLowerCase() === email)) {
-    res.status(409).json({ error: 'An account with this email already exists.' });
-    return;
-  }
-
-  // Link to existing member by email if one exists, otherwise create pending member record
-  let existingMember = db.members.find((m) => m.email.toLowerCase() === email);
-  if (!existingMember) {
-    db.counters.memberSeq += 1;
-    const memberCode = `VTX-${new Date().getFullYear()}-${String(db.counters.memberSeq).padStart(4, '0')}`;
-    const chosenPlan = db.plans.find((p) => p.id === planId) || db.plans[0];
-    const today = todayIso();
-    existingMember = {
-      id: `mem-${crypto.randomUUID().slice(0, 8)}`,
-      memberId: memberCode,
-      fullName,
-      photoUrl: '',
-      dob: '',
-      gender: 'Other',
-      phone,
-      email,
-      address: '',
-      emergencyContact: '',
-      joiningDate: today,
-      planId: chosenPlan ? chosenPlan.id : '',
-      planName: chosenPlan ? chosenPlan.name : 'Pending Selection',
-      startDate: today,
-      expiryDate: today,
-      status: 'Pending',
-      frozenDays: 0,
-      assignedTrainerId: '',
-      assignedTrainerName: 'Unassigned',
-      medicalNotes: '',
-      createdAt: today,
-    };
-    db.members.unshift(existingMember);
-    db.notifications.unshift({
-      id: `notif-${crypto.randomUUID().slice(0, 8)}`,
-      title: 'New Member Registration',
-      message: `${fullName} (${memberCode}) registered via the Member Portal (Pending activation).`,
-      type: 'System',
-      severity: 'info',
-      isRead: false,
-      createdAt: today,
-    });
-  }
-
-  const { hash, salt } = hashPassword(password);
-  const user: StoredUser = {
-    id: `usr-${crypto.randomUUID().slice(0, 8)}`,
-    fullName,
-    email,
-    phone,
-    role: 'member',
-    isActive: true,
-    linkedMemberId: existingMember.memberId,
-    passwordHash: hash,
-    passwordSalt: salt,
-    createdAt: todayIso(),
-    lastLoginAt: new Date().toISOString(),
-  };
-
-  db.users.push(user);
-  syncUsersCache(db.users);
-  await persistDb(db);
-
-  const token = signAuthToken(user);
-  res.status(201).json({ token, user: sanitizeUser(user) });
-});
-
-app.post('/api/auth/forgot-password', async (req, res) => {
-  const email = cleanStr(req.body?.email, 160).toLowerCase();
-  const phone = cleanStr(req.body?.phone, 40);
-
-  if (!isValidEmail(email) || !phone) {
-    res.status(400).json({ error: 'Provide both your registered email and mobile number.' });
-    return;
-  }
-
-  const db = await getDb();
-  const user = db.users.find((u) => u.email.toLowerCase() === email && u.isActive);
-  const inputDigits = normalizePhoneDigits(phone);
-  const storedDigits = user ? normalizePhoneDigits(user.phone) : '';
-
-  // Verify last 7+ digits match stored phone to prevent unauthenticated token takeover
-  if (!user || inputDigits.length < 7 || !storedDigits.endsWith(inputDigits.slice(-7))) {
-    res.status(400).json({
-      error:
-        'Could not verify email and mobile number match. Please verify your details or ask the Gym Admin to issue a reset code.',
-    });
-    return;
-  }
-
-  const resetCode = crypto.randomBytes(3).toString('hex').toUpperCase();
-  user.resetCodeHash = hashResetCode(resetCode);
-  user.resetCodeExpiresAt = Date.now() + 15 * 60 * 1000;
-  await persistDb(db);
-
-  res.json({
-    verified: true,
-    resetCode,
-    expiresInMinutes: 15,
-  });
-});
-
-app.post('/api/auth/reset-password', async (req, res) => {
-  const email = cleanStr(req.body?.email, 160).toLowerCase();
-  const resetCode = cleanStr(req.body?.resetCode, 20).toUpperCase();
-  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
-
-  if (!isValidEmail(email) || !resetCode || newPassword.length < 8) {
-    res.status(400).json({ error: 'Valid email, reset code, and new password (8+ chars) are required.' });
-    return;
-  }
-
-  const db = await getDb();
-  const user = db.users.find((u) => u.email.toLowerCase() === email);
-  if (
-    !user ||
-    !user.resetCodeHash ||
-    !user.resetCodeExpiresAt ||
-    Date.now() > user.resetCodeExpiresAt ||
-    hashResetCode(resetCode) !== user.resetCodeHash
-  ) {
-    res.status(400).json({ error: 'Invalid or expired reset code.' });
-    return;
-  }
-
-  const { hash, salt } = hashPassword(newPassword);
-  user.passwordHash = hash;
-  user.passwordSalt = salt;
-  delete user.resetCodeHash;
-  delete user.resetCodeExpiresAt;
-  await persistDb(db);
-
-  res.json({ success: true });
-});
-
+// ================= AUTHENTICATION ENDPOINTS (FIREBASE AUTH BACKED) =================
 app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ user: sanitizeUser(req.authUser!) });
 });
 
-app.post('/api/auth/change-password', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
-  if (newPassword.length < 8) {
-    res.status(400).json({ error: 'New password must be at least 8 characters.' });
-    return;
-  }
-
+app.post('/api/auth/sync', requireAuth, async (req: AuthenticatedRequest, res) => {
   const db = await getDb();
   const user = db.users.find((u) => u.id === req.authUser!.id);
-  if (!user || !verifyPassword(currentPassword, user.passwordHash, user.passwordSalt)) {
-    res.status(400).json({ error: 'Current password is incorrect.' });
+  if (!user) {
+    res.status(404).json({ error: 'User profile not found.' });
     return;
   }
 
-  const { hash, salt } = hashPassword(newPassword);
-  user.passwordHash = hash;
-  user.passwordSalt = salt;
+  const fullName = cleanStr(req.body?.fullName, 120);
+  const phone = cleanStr(req.body?.phone, 40);
+  const planId = cleanStr(req.body?.planId, 80);
+
+  if (fullName && user.fullName !== fullName) {
+    user.fullName = fullName;
+  }
+  if (phone && !user.phone) {
+    user.phone = phone;
+  }
+
+  // For MEMBER self-registration (Email or Google), create pending member record if missing
+  if (user.role === 'MEMBER' && !user.linkedMemberId) {
+    let existingMember = db.members.find((m) => m.email.toLowerCase() === user.email.toLowerCase());
+    if (!existingMember) {
+      db.counters.memberSeq += 1;
+      const memberCode = `VTX-${new Date().getFullYear()}-${String(db.counters.memberSeq).padStart(4, '0')}`;
+      const chosenPlan = db.plans.find((p) => p.id === planId) || db.plans[0];
+      const today = todayIso();
+      existingMember = {
+        id: `mem-${crypto.randomUUID().slice(0, 8)}`,
+        memberId: memberCode,
+        fullName: user.fullName,
+        photoUrl: '',
+        dob: '',
+        gender: 'Other',
+        phone: phone || user.phone || '',
+        email: user.email,
+        address: '',
+        emergencyContact: '',
+        joiningDate: today,
+        planId: chosenPlan ? chosenPlan.id : '',
+        planName: chosenPlan ? chosenPlan.name : 'Pending Selection',
+        startDate: today,
+        expiryDate: today,
+        status: 'Pending',
+        frozenDays: 0,
+        assignedTrainerId: '',
+        assignedTrainerName: 'Unassigned',
+        medicalNotes: '',
+        createdAt: today,
+      };
+      db.members.unshift(existingMember);
+      db.notifications.unshift({
+        id: `notif-${crypto.randomUUID().slice(0, 8)}`,
+        title: 'New Member Registration',
+        message: `${user.fullName} (${memberCode}) registered via the Member Portal (Pending activation).`,
+        type: 'System',
+        severity: 'info',
+        isRead: false,
+        createdAt: today,
+      });
+    }
+    if (existingMember) {
+      user.linkedMemberId = existingMember.memberId;
+    }
+  }
+
   await persistDb(db);
-  res.json({ success: true });
+  res.json({ user: sanitizeUser(user) });
+});
+
+app.post('/api/auth/password-changed', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const db = await getDb();
+  const user = db.users.find((u) => u.id === req.authUser!.id);
+  if (!user) {
+    res.status(404).json({ error: 'User profile not found.' });
+    return;
+  }
+  user.mustChangePassword = false;
+  await persistDb(db);
+  res.json({ success: true, user: sanitizeUser(user) });
 });
 
 // ================= PORTAL DATA BOOTSTRAP =================
 app.get('/api/portal/me', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const db = await getDb();
   const user = req.authUser!;
+  if (user.mustChangePassword) {
+    res.status(403).json({
+      error: 'Initial password change required before accessing the control centre.',
+      mustChangePassword: true,
+    });
+    return;
+  }
+
+  const db = await getDb();
   const today = todayIso();
   const warnDays = db.siteSettings.expiryWarningDaysPrimary || 7;
 
@@ -401,7 +277,7 @@ app.get('/api/portal/me', requireAuth, async (req: AuthenticatedRequest, res) =>
     status: computeMemberStatus(m, warnDays),
   }));
 
-  if (user.role === 'member') {
+  if (user.role === 'MEMBER') {
     const member =
       db.members.find((m) => m.memberId === user.linkedMemberId || m.email.toLowerCase() === user.email.toLowerCase()) ||
       null;
@@ -422,7 +298,7 @@ app.get('/api/portal/me', requireAuth, async (req: AuthenticatedRequest, res) =>
     return;
   }
 
-  if (user.role === 'trainer') {
+  if (user.role === 'TRAINER') {
     const trainer =
       db.trainers.find((t) => t.id === user.linkedTrainerId || t.email.toLowerCase() === user.email.toLowerCase()) ||
       null;
@@ -445,7 +321,7 @@ app.get('/api/portal/me', requireAuth, async (req: AuthenticatedRequest, res) =>
     return;
   }
 
-  // Super Admin or Admin / Receptionist
+  // SUPER_ADMIN or ADMIN
   res.json({
     role: user.role,
     siteSettings: db.siteSettings,
@@ -460,11 +336,11 @@ app.get('/api/portal/me', requireAuth, async (req: AuthenticatedRequest, res) =>
     enquiries: db.enquiries,
     transactions: db.transactions,
     notifications: db.notifications,
-    users: user.role === 'super_admin' ? db.users.map(sanitizeUser) : [],
+    users: user.role === 'SUPER_ADMIN' ? db.users.map(sanitizeUser) : [],
   });
 });
 
-app.get('/api/dashboard/summary', requireAuth, requireRoles('super_admin', 'admin'), async (_req, res) => {
+app.get('/api/dashboard/summary', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (_req, res) => {
   const db = await getDb();
   const today = todayIso();
   const monthPrefix = today.slice(0, 7);
@@ -542,7 +418,7 @@ app.get('/api/dashboard/summary', requireAuth, requireRoles('super_admin', 'admi
 });
 
 // ================= MEMBER MANAGEMENT =================
-app.post('/api/members', requireAuth, requireRoles('super_admin', 'admin'), async (req: AuthenticatedRequest, res) => {
+app.post('/api/members', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req: AuthenticatedRequest, res) => {
   const fullName = cleanStr(req.body?.fullName, 120);
   const phone = cleanStr(req.body?.phone, 40);
   const email = cleanStr(req.body?.email, 160).toLowerCase();
@@ -661,9 +537,9 @@ app.put('/api/members/:id', requireAuth, async (req: AuthenticatedRequest, res) 
     return;
   }
 
-  const isStaff = req.authUser!.role === 'super_admin' || req.authUser!.role === 'admin';
+  const isStaff = req.authUser!.role === 'SUPER_ADMIN' || req.authUser!.role === 'ADMIN';
   const isSelf =
-    req.authUser!.role === 'member' &&
+    req.authUser!.role === 'MEMBER' &&
     (member.memberId === req.authUser!.linkedMemberId ||
       member.email.toLowerCase() === req.authUser!.email.toLowerCase());
 
@@ -680,7 +556,15 @@ app.put('/api/members/:id', requireAuth, async (req: AuthenticatedRequest, res) 
     member.photoUrl = req.body.photoUrl;
   }
 
-  if (req.body?.phone) member.phone = cleanStr(req.body.phone, 40);
+  if (typeof req.body?.phone === 'string') {
+    member.phone = cleanStr(req.body.phone, 40);
+    const linkedUser = db.users.find(
+      (u) => u.linkedMemberId === member.memberId || u.email.toLowerCase() === member.email.toLowerCase()
+    );
+    if (linkedUser) {
+      linkedUser.phone = member.phone;
+    }
+  }
   if (typeof req.body?.address === 'string') member.address = cleanStr(req.body.address, 300);
   if (typeof req.body?.emergencyContact === 'string') {
     member.emergencyContact = cleanStr(req.body.emergencyContact, 160);
@@ -720,7 +604,7 @@ app.put('/api/members/:id', requireAuth, async (req: AuthenticatedRequest, res) 
   res.json({ member });
 });
 
-app.delete('/api/members/:id', requireAuth, requireRoles('super_admin', 'admin'), async (req, res) => {
+app.delete('/api/members/:id', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res) => {
   const db = await getDb();
   const idx = db.members.findIndex((m) => m.id === req.params.id || m.memberId === req.params.id);
   if (idx === -1) {
@@ -733,7 +617,7 @@ app.delete('/api/members/:id', requireAuth, requireRoles('super_admin', 'admin')
 });
 
 // ================= MEMBERSHIP LIFECYCLE ENGINE =================
-app.post('/api/memberships/action', requireAuth, requireRoles('super_admin', 'admin'), async (req: AuthenticatedRequest, res) => {
+app.post('/api/memberships/action', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req: AuthenticatedRequest, res) => {
   const memberId = cleanStr(req.body?.memberId, 60);
   const action = cleanStr(req.body?.action, 40) as MembershipHistoryEntry['action'];
   const db = await getDb();
@@ -856,7 +740,7 @@ app.post('/api/memberships/action', requireAuth, requireRoles('super_admin', 'ad
 });
 
 // ================= PLANS CRUD =================
-app.post('/api/plans', requireAuth, requireRoles('super_admin', 'admin'), async (req, res) => {
+app.post('/api/plans', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res) => {
   const name = cleanStr(req.body?.name, 80);
   const durationLabel = cleanStr(req.body?.durationLabel, 40) || '1 Month';
   const durationDays = Math.max(1, Number(req.body?.durationDays) || 30);
@@ -885,7 +769,7 @@ app.post('/api/plans', requireAuth, requireRoles('super_admin', 'admin'), async 
   res.status(201).json({ plan });
 });
 
-app.put('/api/plans/:id', requireAuth, requireRoles('super_admin', 'admin'), async (req, res) => {
+app.put('/api/plans/:id', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res) => {
   const db = await getDb();
   const plan = db.plans.find((p) => p.id === req.params.id);
   if (!plan) {
@@ -911,7 +795,7 @@ app.put('/api/plans/:id', requireAuth, requireRoles('super_admin', 'admin'), asy
   res.json({ plan });
 });
 
-app.delete('/api/plans/:id', requireAuth, requireRoles('super_admin', 'admin'), async (req, res) => {
+app.delete('/api/plans/:id', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res) => {
   const db = await getDb();
   const idx = db.plans.findIndex((p) => p.id === req.params.id);
   if (idx === -1) {
@@ -924,7 +808,7 @@ app.delete('/api/plans/:id', requireAuth, requireRoles('super_admin', 'admin'), 
 });
 
 // ================= PAYMENTS & RECEIPTS =================
-app.post('/api/payments', requireAuth, requireRoles('super_admin', 'admin'), async (req: AuthenticatedRequest, res) => {
+app.post('/api/payments', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req: AuthenticatedRequest, res) => {
   const db = await getDb();
   const member = db.members.find((m) => m.memberId === req.body?.memberId || m.id === req.body?.memberId);
   if (!member) {
@@ -981,7 +865,7 @@ app.post('/api/payments', requireAuth, requireRoles('super_admin', 'admin'), asy
   res.status(201).json({ payment });
 });
 
-app.patch('/api/payments/:id/verify', requireAuth, requireRoles('super_admin', 'admin'), async (req: AuthenticatedRequest, res) => {
+app.patch('/api/payments/:id/verify', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req: AuthenticatedRequest, res) => {
   const db = await getDb();
   const payment = db.payments.find((p) => p.id === req.params.id);
   if (!payment) {
@@ -1006,7 +890,7 @@ app.patch('/api/payments/:id/verify', requireAuth, requireRoles('super_admin', '
   res.json({ payment });
 });
 
-app.post('/api/payments/:id/refund', requireAuth, requireRoles('super_admin', 'admin'), async (req: AuthenticatedRequest, res) => {
+app.post('/api/payments/:id/refund', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req: AuthenticatedRequest, res) => {
   const db = await getDb();
   const payment = db.payments.find((p) => p.id === req.params.id);
   if (!payment) {
@@ -1035,7 +919,7 @@ app.post('/api/payments/:id/refund', requireAuth, requireRoles('super_admin', 'a
 });
 
 // ================= ATTENDANCE =================
-app.post('/api/attendance/checkin', requireAuth, requireRoles('super_admin', 'admin', 'trainer'), async (req: AuthenticatedRequest, res) => {
+app.post('/api/attendance/checkin', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN', 'TRAINER'), async (req: AuthenticatedRequest, res) => {
   const db = await getDb();
   const member = db.members.find((m) => m.memberId === req.body?.memberId || m.id === req.body?.memberId);
   if (!member) {
@@ -1058,7 +942,7 @@ app.post('/api/attendance/checkin', requireAuth, requireRoles('super_admin', 'ad
   res.status(201).json({ record });
 });
 
-app.post('/api/attendance/:id/checkout', requireAuth, requireRoles('super_admin', 'admin', 'trainer'), async (req, res) => {
+app.post('/api/attendance/:id/checkout', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN', 'TRAINER'), async (req, res) => {
   const db = await getDb();
   const record = db.attendance.find((a) => a.id === req.params.id);
   if (!record) {
@@ -1072,7 +956,7 @@ app.post('/api/attendance/:id/checkout', requireAuth, requireRoles('super_admin'
 });
 
 // ================= TRAINERS CRUD =================
-app.post('/api/trainers', requireAuth, requireRoles('super_admin', 'admin'), async (req, res) => {
+app.post('/api/trainers', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res) => {
   const name = cleanStr(req.body?.name, 120);
   const specialization = cleanStr(req.body?.specialization, 140);
   if (!name || !specialization) {
@@ -1104,7 +988,7 @@ app.post('/api/trainers', requireAuth, requireRoles('super_admin', 'admin'), asy
   res.status(201).json({ trainer });
 });
 
-app.put('/api/trainers/:id', requireAuth, requireRoles('super_admin', 'admin'), async (req, res) => {
+app.put('/api/trainers/:id', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res) => {
   const db = await getDb();
   const trainer = db.trainers.find((t) => t.id === req.params.id);
   if (!trainer) {
@@ -1128,7 +1012,7 @@ app.put('/api/trainers/:id', requireAuth, requireRoles('super_admin', 'admin'), 
   res.json({ trainer });
 });
 
-app.delete('/api/trainers/:id', requireAuth, requireRoles('super_admin', 'admin'), async (req, res) => {
+app.delete('/api/trainers/:id', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res) => {
   const db = await getDb();
   const idx = db.trainers.findIndex((t) => t.id === req.params.id);
   if (idx === -1) {
@@ -1141,7 +1025,7 @@ app.delete('/api/trainers/:id', requireAuth, requireRoles('super_admin', 'admin'
 });
 
 // ================= WORKOUT & DIET PLANS =================
-app.post('/api/workouts', requireAuth, requireRoles('super_admin', 'admin', 'trainer'), async (req: AuthenticatedRequest, res) => {
+app.post('/api/workouts', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN', 'TRAINER'), async (req: AuthenticatedRequest, res) => {
   const title = cleanStr(req.body?.title, 120);
   if (!title) {
     res.status(400).json({ error: 'Workout title is required.' });
@@ -1171,14 +1055,14 @@ app.post('/api/workouts', requireAuth, requireRoles('super_admin', 'admin', 'tra
   res.status(201).json({ workout });
 });
 
-app.delete('/api/workouts/:id', requireAuth, requireRoles('super_admin', 'admin', 'trainer'), async (req, res) => {
+app.delete('/api/workouts/:id', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN', 'TRAINER'), async (req, res) => {
   const db = await getDb();
   db.workouts = db.workouts.filter((w) => w.id !== req.params.id);
   await persistDb(db);
   res.json({ success: true });
 });
 
-app.post('/api/diets', requireAuth, requireRoles('super_admin', 'admin', 'trainer'), async (req: AuthenticatedRequest, res) => {
+app.post('/api/diets', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN', 'TRAINER'), async (req: AuthenticatedRequest, res) => {
   const title = cleanStr(req.body?.title, 120);
   if (!title) {
     res.status(400).json({ error: 'Diet plan title is required.' });
@@ -1208,7 +1092,7 @@ app.post('/api/diets', requireAuth, requireRoles('super_admin', 'admin', 'traine
   res.status(201).json({ diet });
 });
 
-app.delete('/api/diets/:id', requireAuth, requireRoles('super_admin', 'admin', 'trainer'), async (req, res) => {
+app.delete('/api/diets/:id', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN', 'TRAINER'), async (req, res) => {
   const db = await getDb();
   db.diets = db.diets.filter((d) => d.id !== req.params.id);
   await persistDb(db);
@@ -1216,7 +1100,7 @@ app.delete('/api/diets/:id', requireAuth, requireRoles('super_admin', 'admin', '
 });
 
 // ================= ENQUIRIES, TRANSACTIONS, NOTIFICATIONS =================
-app.patch('/api/enquiries/:id', requireAuth, requireRoles('super_admin', 'admin'), async (req, res) => {
+app.patch('/api/enquiries/:id', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res) => {
   const db = await getDb();
   const enq = db.enquiries.find((e) => e.id === req.params.id);
   if (!enq) {
@@ -1231,14 +1115,14 @@ app.patch('/api/enquiries/:id', requireAuth, requireRoles('super_admin', 'admin'
   res.json({ enquiry: enq });
 });
 
-app.delete('/api/enquiries/:id', requireAuth, requireRoles('super_admin', 'admin'), async (req, res) => {
+app.delete('/api/enquiries/:id', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res) => {
   const db = await getDb();
   db.enquiries = db.enquiries.filter((e) => e.id !== req.params.id);
   await persistDb(db);
   res.json({ success: true });
 });
 
-app.post('/api/transactions', requireAuth, requireRoles('super_admin', 'admin'), async (req: AuthenticatedRequest, res) => {
+app.post('/api/transactions', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req: AuthenticatedRequest, res) => {
   const type: 'Income' | 'Expense' = req.body?.type === 'Income' ? 'Income' : 'Expense';
   const category = cleanStr(req.body?.category, 80) || 'General';
   const description = cleanStr(req.body?.description, 240);
@@ -1262,14 +1146,14 @@ app.post('/api/transactions', requireAuth, requireRoles('super_admin', 'admin'),
   res.status(201).json({ transaction: tx });
 });
 
-app.delete('/api/transactions/:id', requireAuth, requireRoles('super_admin'), async (req, res) => {
+app.delete('/api/transactions/:id', requireAuth, requireRoles('SUPER_ADMIN'), async (req, res) => {
   const db = await getDb();
   db.transactions = db.transactions.filter((t) => t.id !== req.params.id);
   await persistDb(db);
   res.json({ success: true });
 });
 
-app.patch('/api/notifications/:id/read', requireAuth, requireRoles('super_admin', 'admin'), async (req, res) => {
+app.patch('/api/notifications/:id/read', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res) => {
   const db = await getDb();
   const notif = db.notifications.find((n) => n.id === req.params.id);
   if (notif) {
@@ -1279,7 +1163,7 @@ app.patch('/api/notifications/:id/read', requireAuth, requireRoles('super_admin'
   res.json({ success: true });
 });
 
-app.post('/api/notifications', requireAuth, requireRoles('super_admin', 'admin'), async (req, res) => {
+app.post('/api/notifications', requireAuth, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res) => {
   const title = cleanStr(req.body?.title, 120);
   const message = cleanStr(req.body?.message, 400);
   if (!title || !message) {
@@ -1305,7 +1189,7 @@ app.post('/api/notifications', requireAuth, requireRoles('super_admin', 'admin')
 });
 
 // ================= WEBSITE & SETTINGS MANAGEMENT (SUPER ADMIN) =================
-app.put('/api/settings/site', requireAuth, requireRoles('super_admin'), async (req, res) => {
+app.put('/api/settings/site', requireAuth, requireRoles('SUPER_ADMIN'), async (req, res) => {
   const db = await getDb();
   const incoming = req.body || {};
   db.siteSettings = {
@@ -1339,53 +1223,56 @@ app.put('/api/settings/site', requireAuth, requireRoles('super_admin'), async (r
 });
 
 // ================= USER & ROLE MANAGEMENT (SUPER ADMIN ONLY) =================
-app.get('/api/users', requireAuth, requireRoles('super_admin'), async (_req, res) => {
+app.get('/api/users', requireAuth, requireRoles('SUPER_ADMIN'), async (_req, res) => {
   const db = await getDb();
   res.json({ users: db.users.map(sanitizeUser) });
 });
 
-app.post('/api/users', requireAuth, requireRoles('super_admin'), async (req, res) => {
+app.post('/api/users', requireAuth, requireRoles('SUPER_ADMIN'), async (req, res) => {
   const fullName = cleanStr(req.body?.fullName, 120);
   const email = cleanStr(req.body?.email, 160).toLowerCase();
   const phone = cleanStr(req.body?.phone, 40);
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  const role: UserRole = ['super_admin', 'admin', 'trainer', 'member'].includes(req.body?.role)
+  const uid = cleanStr(req.body?.uid, 128);
+  const role: UserRole = ['SUPER_ADMIN', 'ADMIN', 'TRAINER', 'MEMBER'].includes(req.body?.role)
     ? req.body.role
-    : 'member';
+    : 'ADMIN';
 
-  if (!fullName || !isValidEmail(email) || password.length < 8) {
-    res.status(400).json({ error: 'Full name, valid email, and password (8+ chars) are required.' });
+  if (!fullName || !isValidEmail(email)) {
+    res.status(400).json({ error: 'Full name and a valid email address are required.' });
+    return;
+  }
+  if (email === SUPER_ADMIN_EMAIL && role !== 'SUPER_ADMIN') {
+    res.status(400).json({ error: 'The primary Super Admin account cannot be assigned a lower role.' });
     return;
   }
 
   const db = await getDb();
-  if (db.users.some((u) => u.email.toLowerCase() === email)) {
+  const existing = db.users.find((u) => u.email.toLowerCase() === email);
+  if (existing) {
     res.status(409).json({ error: 'An account with this email already exists.' });
     return;
   }
 
-  const { hash, salt } = hashPassword(password);
   const user: StoredUser = {
     id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+    uid: uid || '',
     fullName,
     email,
     phone: phone || db.siteSettings.phone,
     role,
     isActive: true,
+    mustChangePassword: req.body?.mustChangePassword !== false,
     linkedMemberId: cleanStr(req.body?.linkedMemberId, 60) || undefined,
     linkedTrainerId: cleanStr(req.body?.linkedTrainerId, 60) || undefined,
-    passwordHash: hash,
-    passwordSalt: salt,
     createdAt: todayIso(),
   };
 
   db.users.push(user);
-  syncUsersCache(db.users);
   await persistDb(db);
   res.status(201).json({ user: sanitizeUser(user) });
 });
 
-app.patch('/api/users/:id', requireAuth, requireRoles('super_admin'), async (req: AuthenticatedRequest, res) => {
+app.patch('/api/users/:id', requireAuth, requireRoles('SUPER_ADMIN'), async (req: AuthenticatedRequest, res) => {
   const db = await getDb();
   const target = db.users.find((u) => u.id === req.params.id);
   if (!target) {
@@ -1393,15 +1280,22 @@ app.patch('/api/users/:id', requireAuth, requireRoles('super_admin'), async (req
     return;
   }
 
-  if (target.id === req.authUser!.id && req.body?.isActive === false) {
-    res.status(400).json({ error: 'You cannot deactivate your own active Super Admin session.' });
+  const isPrimaryOwner = target.email.toLowerCase() === SUPER_ADMIN_EMAIL;
+  if ((target.id === req.authUser!.id || isPrimaryOwner) && req.body?.isActive === false) {
+    res.status(400).json({ error: 'The primary Super Admin account cannot be suspended or deactivated.' });
     return;
   }
 
+  if (typeof req.body?.fullName === 'string' && cleanStr(req.body.fullName, 120)) {
+    target.fullName = cleanStr(req.body.fullName, 120);
+  }
+  if (typeof req.body?.phone === 'string') {
+    target.phone = cleanStr(req.body.phone, 40);
+  }
   if (typeof req.body?.isActive === 'boolean') target.isActive = req.body.isActive;
-  if (['super_admin', 'admin', 'trainer', 'member'].includes(req.body?.role)) {
-    if (target.id === req.authUser!.id && req.body.role !== 'super_admin') {
-      res.status(400).json({ error: 'You cannot downgrade your own Super Admin role.' });
+  if (['SUPER_ADMIN', 'ADMIN', 'TRAINER', 'MEMBER'].includes(req.body?.role)) {
+    if ((target.id === req.authUser!.id || isPrimaryOwner) && req.body.role !== 'SUPER_ADMIN') {
+      res.status(400).json({ error: 'The primary Super Admin role cannot be downgraded.' });
       return;
     }
     target.role = req.body.role;
@@ -1409,23 +1303,25 @@ app.patch('/api/users/:id', requireAuth, requireRoles('super_admin'), async (req
   if (req.body?.linkedMemberId !== undefined) target.linkedMemberId = cleanStr(req.body.linkedMemberId, 60) || undefined;
   if (req.body?.linkedTrainerId !== undefined) target.linkedTrainerId = cleanStr(req.body.linkedTrainerId, 60) || undefined;
 
-  syncUsersCache(db.users);
   await persistDb(db);
   res.json({ user: sanitizeUser(target) });
 });
 
-app.post('/api/users/:id/reset-code', requireAuth, requireRoles('super_admin'), async (req, res) => {
+app.delete('/api/users/:id', requireAuth, requireRoles('SUPER_ADMIN'), async (req: AuthenticatedRequest, res) => {
   const db = await getDb();
-  const target = db.users.find((u) => u.id === req.params.id);
-  if (!target) {
+  const idx = db.users.findIndex((u) => u.id === req.params.id);
+  if (idx === -1) {
     res.status(404).json({ error: 'User not found.' });
     return;
   }
-  const resetCode = crypto.randomBytes(3).toString('hex').toUpperCase();
-  target.resetCodeHash = hashResetCode(resetCode);
-  target.resetCodeExpiresAt = Date.now() + 15 * 60 * 1000;
+  const target = db.users[idx];
+  if (target.id === req.authUser!.id || target.email.toLowerCase() === SUPER_ADMIN_EMAIL) {
+    res.status(400).json({ error: 'You cannot delete the active Super Admin account.' });
+    return;
+  }
+  db.users.splice(idx, 1);
   await persistDb(db);
-  res.json({ resetCode, email: target.email, expiresInMinutes: 15 });
+  res.json({ success: true });
 });
 
 // ================= VITE / STATIC FRONTEND =================

@@ -1,3 +1,5 @@
+import { auth } from './firebase';
+
 let inMemoryAuthToken: string | null = null;
 
 export function setAuthToken(token: string | null) {
@@ -13,8 +15,19 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
-  if (inMemoryAuthToken) {
-    headers.set('Authorization', `Bearer ${inMemoryAuthToken}`);
+
+  let token = inMemoryAuthToken;
+  if (auth.currentUser) {
+    try {
+      token = await auth.currentUser.getIdToken();
+      inMemoryAuthToken = token;
+    } catch {
+      // Fall back to existing token if getIdToken fails transiently
+    }
+  }
+
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
 
   const res = await fetch(url, {

@@ -1,4 +1,4 @@
-export type UserRole = 'super_admin' | 'admin' | 'trainer' | 'member';
+export type UserRole = 'SUPER_ADMIN' | 'ADMIN' | 'TRAINER' | 'MEMBER';
 
 export type MembershipStatus =
   | 'Active'
@@ -19,11 +19,13 @@ export type PaymentStatus = 'Verified' | 'Pending' | 'Refunded';
 
 export interface UserAccount {
   id: string;
+  uid?: string;
   fullName: string;
   email: string;
   phone: string;
   role: UserRole;
   isActive: boolean;
+  mustChangePassword?: boolean;
   linkedMemberId?: string;
   linkedTrainerId?: string;
   createdAt: string;

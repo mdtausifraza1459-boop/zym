@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AuthPortalModal } from './components/AuthPortalModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { MemberDashboard } from './components/MemberDashboard';
 import { PublicWebsite } from './components/PublicWebsite';
 import { TrainerDashboard } from './components/TrainerDashboard';
 import { apiFetch, setAuthToken } from './lib/api';
+import { auth, syncVerifiedUserToFirestore, testFirestoreConnection } from './lib/firebase';
 import type { MembershipPlan, SiteSettings, TrainerProfile, UserAccount } from './types';
 
 interface PublicBootstrapPayload {
@@ -17,8 +20,11 @@ export default function App() {
   const [bootstrap, setBootstrap] = useState<PublicBootstrapPayload | null>(null);
   const [loadError, setLoadError] = useState('');
   const [user, setUser] = useState<UserAccount | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [view, setView] = useState<'public' | 'auth' | 'dashboard'>('public');
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authMode, setAuthMode] = useState<
+    'login' | 'register' | 'forgot' | 'force-password-change' | 'verify-email'
+  >('login');
   const [preselectedPlanId, setPreselectedPlanId] = useState('');
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
 
@@ -34,18 +40,71 @@ export default function App() {
 
   useEffect(() => {
     fetchBootstrap();
+    testFirestoreConnection();
     const handleQuota = () => setMapsQuotaExceeded(true);
     window.addEventListener('gmp-quota-exceeded', handleQuota);
     return () => window.removeEventListener('gmp-quota-exceeded', handleQuota);
   }, [fetchBootstrap]);
 
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        setAuthToken(null);
+        setUser(null);
+        setAuthReady(true);
+        return;
+      }
+
+      if (!fbUser.emailVerified) {
+        setAuthToken(null);
+        setUser(null);
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        const token = await fbUser.getIdToken();
+        setAuthToken(token);
+        try {
+          await syncVerifiedUserToFirestore(fbUser);
+        } catch (syncErr) {
+          const msg = syncErr instanceof Error ? syncErr.message : String(syncErr);
+          if (msg.includes('permission-denied') || msg.includes('PERMISSION_DENIED')) {
+            throw syncErr;
+          }
+          console.warn('Firestore profile sync skipped while offline:', msg);
+        }
+        const me = await apiFetch<{ user: UserAccount }>('/api/auth/me');
+        setUser(me.user);
+        if (me.user.mustChangePassword) {
+          setAuthMode('force-password-change');
+          setView('auth');
+        }
+      } catch (err) {
+        console.error('Auth session initialization failed:', err);
+        setAuthToken(null);
+        setUser(null);
+      } finally {
+        setAuthReady(true);
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
   const handleAuthenticated = (authenticatedUser: UserAccount) => {
     setUser(authenticatedUser);
+    if (authenticatedUser.mustChangePassword) {
+      setAuthMode('force-password-change');
+      setView('auth');
+      return;
+    }
     setView('dashboard');
     window.scrollTo({ top: 0 });
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await signOut(auth);
     setAuthToken(null);
     setUser(null);
     setView('public');
@@ -65,7 +124,7 @@ export default function App() {
     );
   }
 
-  if (!bootstrap) {
+  if (!bootstrap || !authReady) {
     return (
       <div className="min-h-screen bg-[#080B0A] text-[#A1ABA6] flex items-center justify-center text-sm">
         Loading Vortex Athletic...
@@ -74,7 +133,7 @@ export default function App() {
   }
 
   return (
-    <>
+    <ErrorBoundary>
       {mapsQuotaExceeded && (
         <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
           <span>
@@ -98,14 +157,18 @@ export default function App() {
           plans={bootstrap.plans}
           initialMode={authMode}
           preselectedPlanId={preselectedPlanId}
+          activeUser={user}
           onAuthenticated={handleAuthenticated}
-          onBackToWebsite={() => setView('public')}
+          onBackToWebsite={() => {
+            if (user?.mustChangePassword) return;
+            setView('public');
+          }}
         />
       )}
 
-      {view === 'dashboard' && user && (
+      {view === 'dashboard' && user && !user.mustChangePassword && (
         <>
-          {(user.role === 'super_admin' || user.role === 'admin') && (
+          {(user.role === 'SUPER_ADMIN' || user.role === 'ADMIN') && (
             <AdminDashboard
               user={user}
               onLogout={handleLogout}
@@ -113,14 +176,14 @@ export default function App() {
               onSiteSettingsUpdated={fetchBootstrap}
             />
           )}
-          {user.role === 'trainer' && (
+          {user.role === 'TRAINER' && (
             <TrainerDashboard
               user={user}
               onLogout={handleLogout}
               onBackToSite={() => setView('public')}
             />
           )}
-          {user.role === 'member' && (
+          {user.role === 'MEMBER' && (
             <MemberDashboard
               user={user}
               onLogout={handleLogout}
@@ -142,9 +205,16 @@ export default function App() {
             setView('auth');
             window.scrollTo({ top: 0 });
           }}
-          onGoToDashboard={() => setView('dashboard')}
+          onGoToDashboard={() => {
+            if (user?.mustChangePassword) {
+              setAuthMode('force-password-change');
+              setView('auth');
+            } else {
+              setView('dashboard');
+            }
+          }}
         />
       )}
-    </>
+    </ErrorBoundary>
   );
 }
