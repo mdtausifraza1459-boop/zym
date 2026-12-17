@@ -1,0 +1,6 @@
+{
+  "name": "Vortex Athletic — Gym & Management Platform",
+  "description": "World-class fitness brand website and complete role-based gym operations management system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
